@@ -134,7 +134,7 @@ function ehObjeto(v: unknown): v is Record<string, unknown> {
 }
 
 /** Padrão do `ignorar` aplicado ao texto inteiro (equivale ao `re.fullmatch` do Python). */
-function regexDoPadrao(p: string): RegExp {
+export function regexDoPadrao(p: string): RegExp {
   return new RegExp('^(?:' + p + ')$', 'u')
 }
 
@@ -311,6 +311,17 @@ export interface RotuloSelecionado {
   numero: number | null
 }
 
+/** Span na horizontal com o centro do bbox dentro do recorte e fora de todas as máscaras (modo nome). */
+export function spanHorizontalNoRecorte(s: Span, largura: number, altura: number, prancha: Prancha): boolean {
+  const d = s.direction ?? [1, 0]
+  if (d[0] !== 1 || d[1] !== 0) return false
+  const [rx0, ry0, rx1, ry1] = prancha.recorte_edificio
+  const cx = centroX(s.bbox) / largura
+  const cy = (s.bbox[1] + s.bbox[3]) / 2 / altura
+  if (!(rx0 <= cx && cx <= rx1 && ry0 <= cy && cy <= ry1)) return false
+  return !(prancha.mascaras ?? []).some(({ retangulo: m }) => m[0] <= cx && cx <= m[2] && m[1] <= cy && cy <= m[3])
+}
+
 /**
  * Modo nome (planta sem área): seleciona e numera os rótulos de ambiente (ver o Python).
  * Candidatos: spans na horizontal, com o tamanho de `config.tamanho` (±0,05 pt), centro dentro
@@ -327,19 +338,11 @@ export function selecionarRotulosNome(
 ): RotuloSelecionado[] {
   const tamanho = Number(config.tamanho)
   const padroes = (config.ignorar ?? []).map(regexDoPadrao)
-  const [rx0, ry0, rx1, ry1] = prancha.recorte_edificio
-  const mascaras = (prancha.mascaras ?? []).map((m) => m.retangulo)
-
   const candidatos: Span[] = []
   for (const s of spans) {
-    const d = s.direction ?? [1, 0]
-    if (d[0] !== 1 || d[1] !== 0) continue
+    if (!spanHorizontalNoRecorte(s, largura, altura, prancha)) continue
     if (Math.abs(s.size - tamanho) > TOLERANCIA_TAMANHO) continue
     const b = s.bbox
-    const cx = centroX(b) / largura
-    const cy = (b[1] + b[3]) / 2 / altura
-    if (!(rx0 <= cx && cx <= rx1 && ry0 <= cy && cy <= ry1)) continue
-    if (mascaras.some((m) => m[0] <= cx && cx <= m[2] && m[1] <= cy && cy <= m[3])) continue
     if (padroes.some((p) => p.test(s.text))) continue
     if (candidatos.some((c) => c.text === s.text && c.bbox.every((x, i) => Math.abs(x - b[i]) <= TOLERANCIA_DUPLICATA))) {
       continue
