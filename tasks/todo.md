@@ -530,3 +530,13 @@ Plano: `tasks/plano-central-modelos.md`; contrato: `docs/contrato-central-modelo
     - Cópia do Storage para o R2 (decisão do usuário): o banco ainda apontava para 80 objetos só no Storage (9 boletins, fotos, modelos, original, logo, relatórios); copiados com os mesmos caminhos e registrados em `arquivo` como confirmados. Toda referência do banco tem arquivo no R2; R2 = `arquivo` (195 objetos, 54 MB).
     - `20261128090000_remover_storage.sql` aplicada (0 políticas em `storage.objects`); 7 buckets do Storage esvaziados e apagados.
     - Primeiro backup (2026-11-22): token `miniappcofz-backup` (Object Read only em `miniappcofz-arquivos`) e os quatro segredos cadastrados pelo usuário; o `[drive]` usa cliente OAuth próprio, publicado "Em produção", com escopo `drive.file` (o client id compartilhado do rclone está sendo desativado). Run 44984063991 concluída com sucesso em 1 min 44 s. Permissão *Account API Tokens: Edit* removida do token da sessão (conferido: 9109); `[drive]` local apagado; logo conferido no `/admin/` e no relatório.
+
+## Plantas sem área nos rótulos (plano: `tasks/plano-rotulos-sem-area.md`)
+
+Motivo: a prancha CE01-11PE02-ARQ-DE008-R08 (Rancho, leiaute térreo) não tem `A=xx m²`; o extrator não achava nenhum ambiente.
+
+- [x] 1 Python: `rotulos_sem_area` (tamanho + padrões a ignorar), `rotulos_descartados`, `renomear` com `numero`, `numero_rotulo`; nome repetido sempre separado e numerado pela posição; nome provisório que colide ganha letra (2b); revisão aceita sufixo de cópia (`-R08_1.pdf`). Prancha real: 88 ambientes, 13 em `revisar`. HTO e COFZ sem mudança.
+- [x] 2 Port TS (`extrair.ts`, `editor.ts`): paridade exata com o Python na prancha real (pinos ≤ 1·10⁻⁶).
+- [x] 3 Site: painel "Rótulos sem área" na etapa Ambientes (aviso quando não há `A=`, tamanho sugerido, caixas "É ambiente", padrões), "Descartar rótulo"/"Restaurar", `docs/admin.md`. Testes: app 1267, Python 180.
+- [ ] Usuário: cadastrar o Rancho no site (nomes finais, descartar os rótulos duplicados: Recebimento, Secretaria, Cocção, Refeitório praças; conferir Pré-preparo de proteínas e Refeitório oficiais). O carimbo da prancha ainda diz R07.
+- Não rodado: e2e (Playwright) do editor.
