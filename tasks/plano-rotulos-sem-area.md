@@ -51,7 +51,11 @@ pareia nome + área e, sem área, não acha nenhum ambiente. Decisões do usuár
    `rotulo_bbox` = bbox do nome normalizado (6 casas).
 8. Nome repetido entre os restantes não renomeados (2 ou mais): `nome_operacional` recebe
    " <numero>" (o número original, para o código não mudar quando outro rótulo for descartado).
-   Se sobrar um só, sem sufixo.
+   Se sobrar um só, sem sufixo. Se o slug do nome provisório já estiver ocupado (por um rótulo não
+   provisório do pavimento ou por um provisório anterior na ordem de posição — ex.: "BHO. PCD" nº 2
+   e o rótulo "BHO. PCD 2"), acrescentar letra: "2b", "2c"..., com o item de `revisar`
+   `{"pavimento", "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
+   "nome"}` (antes dos itens de nomes repetidos). A extração nunca falha por isso.
 9. `revisar`, por nome com 2+ rótulos restantes: `{"pavimento", "motivo": "mesmo nome em vários
    rótulos (planta sem área); numerados pela posição", "nomes": [...]}`; nomes definidos na
    configuração: motivo "... ; nomes definidos na configuração". No modo nome **não** sai

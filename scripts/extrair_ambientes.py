@@ -729,14 +729,31 @@ def _itens_modo_nome(obra: dict, pav_cfg: dict, pagina: dict, nomes_fixos: dict,
     por_nome: dict[str, list[dict]] = {}
     for item in itens:
         por_nome.setdefault(item["nome_planta"], []).append(item)
+    provisorios: list[dict] = []
+    for grupo in por_nome.values():
+        sem_nome = [g for g in grupo if not g.get("_renomeado")]
+        if len(grupo) >= 2 and len(sem_nome) > 1:
+            provisorios.extend(sem_nome)
+    # Nome provisório ("<nome> <número original>"; o código não muda se outro rótulo for
+    # descartado). Se coincidir com o de outro rótulo (ex.: "BHO. PCD" nº 2 e o rótulo
+    # "BHO. PCD 2"), recebe uma letra (2b, 2c...) e um aviso, em vez de duplicar o id.
+    marcados = {id(p) for p in provisorios}
+    ocupados = {slug(i["nome_operacional"]) for i in itens if id(i) not in marcados}
+    for item in provisorios:
+        base = f"{item['nome_operacional']} {item['numero_rotulo']}"
+        nome, letra = base, ord("b")
+        while slug(nome) in ocupados:
+            nome, letra = f"{base}{chr(letra)}", letra + 1
+        if nome != base:
+            revisar.append({"pavimento": pav,
+                            "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
+                            "nome": nome})
+        item["nome_operacional"] = nome
+        ocupados.add(slug(nome))
     for grupo in por_nome.values():
         if len(grupo) < 2:
             continue
         sem_nome = [g for g in grupo if not g.get("_renomeado")]
-        if len(sem_nome) > 1:
-            for item in sem_nome:
-                # Número original do rótulo: o código não muda se outro rótulo for descartado.
-                item["nome_operacional"] = f"{item['nome_operacional']} {item['numero_rotulo']}"
         motivo = ("mesmo nome em vários rótulos (planta sem área); numerados pela posição" if sem_nome
                   else "mesmo nome em vários rótulos (planta sem área); nomes definidos na configuração")
         revisar.append({"pavimento": pav, "motivo": motivo, "nomes": [g["nome_operacional"] for g in grupo]})

@@ -249,3 +249,15 @@ def test_regex_de_revisao_no_nome_do_arquivo(arquivo, revisao):
 def test_regex_de_revisao_nao_casa_outros_nomes():
     assert mod.REVISAO_RE.search("planta.pdf") is None
     assert mod.REVISAO_RE.search("CE01-R08.pdf.bak") is None
+
+
+def test_nome_provisorio_que_coincide_com_outro_rotulo_ganha_letra():
+    # "BHO. PCD" aparece duas vezes (nº 1 e 2) e há um rótulo próprio "BHO. PCD 2".
+    res = rodar([span("BHO. PCD", 200, 200), span("BHO. PCD", 400, 300), span("BHO. PCD 2", 600, 400)])
+    ids = [a["id"] for a in res["ambientes"]]
+    assert len(ids) == len(set(ids)) == 3
+    assert sorted(nomes(res)) == ["Bho. pcd 1", "Bho. pcd 2", "Bho. pcd 2b"]
+    avisos = [r for r in res["revisar"] if r["motivo"].startswith("nome provisório coincide")]
+    assert avisos == [{"pavimento": "terreo",
+                       "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
+                       "nome": "Bho. pcd 2b"}]
