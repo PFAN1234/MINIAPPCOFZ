@@ -21,6 +21,9 @@ import {
   type PaginaLida,
   type PavimentoConfig,
   type PontoXY,
+  type Prancha,
+  type RotuloDescartado,
+  type RotulosSemArea,
   type Removido,
   type ResultadoExtracao,
   type Span,
@@ -28,7 +31,7 @@ import {
 } from './tipos.ts'
 
 const AREA_RE = /^A=\s*(?<valor>[\d.,]+|Não incluso)\s*m²$/
-export const REVISAO_DO_PDF = /-(R\d+)\.pdf$/i
+export const REVISAO_DO_PDF = /-(R\d+)(?:[_ -]\(?\d+\)?)?\.pdf$/i
 const SLUG_RE = /^[a-z0-9-]+$/
 const STATUS_VALIDOS = ['aguardando_revisao_humana', 'revisado']
 
@@ -36,6 +39,11 @@ const STATUS_VALIDOS = ['aguardando_revisao_humana', 'revisado']
 export const GAP_MIN = -4.0
 export const GAP_MAX = 8.0
 export const DESVIO_CENTRO_MAX = 25.0
+
+// Modo nome (planta sem área), em pontos PDF.
+export const TOLERANCIA_TAMANHO = 0.05 // |size - tamanho| do rótulo
+export const TOLERANCIA_DUPLICATA = 1.0 // bbox de duas cópias exatas do mesmo texto
+export const TOLERANCIA_LINHA = 2.0 // topos de rótulos da mesma linha
 
 // Distâncias normalizadas entre pinos de duas versões da lista.
 export const LIMIAR_DESLOCAMENTO = 0.01
@@ -61,6 +69,7 @@ function repr(v: unknown): string {
   if (typeof v === 'string') return `'${v}'`
   if (Array.isArray(v)) return `[${v.map(repr).join(', ')}]`
   if (v === null || v === undefined) return 'None'
+  if (typeof v === 'boolean') return v ? 'True' : 'False'
   return String(v)
 }
 
@@ -99,6 +108,7 @@ export function validarObra(obra: ObraConfig, slug?: string): void {
       }
     }
   }
+  validarRotulosSemArea(obra, codigos)
   const manter = obra.manter_codigo ?? {}
   if (
     typeof manter !== 'object' ||
@@ -115,6 +125,56 @@ export function validarObra(obra: ObraConfig, slug?: string): void {
         'a revisão humana foi feita em outra revisão da planta: ' +
           "volte o status para 'aguardando_revisao_humana' e confira de novo",
       )
+    }
+  }
+}
+
+function ehObjeto(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/** Padrão do `ignorar` aplicado ao texto inteiro (equivale ao `re.fullmatch` do Python). */
+export function regexDoPadrao(p: string): RegExp {
+  return new RegExp('^(?:' + p + ')$', 'u')
+}
+
+/** Valida `rotulos_sem_area` (modo nome) e `rotulos_descartados`. */
+function validarRotulosSemArea(obra: ObraConfig, codigos: string[]): void {
+  const config = obra.rotulos_sem_area
+  if (config !== undefined && config !== null) {
+    if (!ehObjeto(config)) falhar('\'rotulos_sem_area\' deve ser um objeto {"tamanho", "ignorar"}')
+    const tamanho = (config as { tamanho?: unknown }).tamanho
+    if (typeof tamanho !== 'number' || !(tamanho > 0)) {
+      falhar(`'rotulos_sem_area.tamanho' deve ser um número maior que 0: ${repr(tamanho)}`)
+    }
+    const ignorar = (config as { ignorar?: unknown }).ignorar ?? []
+    if (!Array.isArray(ignorar) || !ignorar.every((p) => typeof p === 'string')) {
+      falhar("'rotulos_sem_area.ignorar' deve ser uma lista de expressões regulares (texto)")
+    }
+    for (const padrao of ignorar as string[]) {
+      try {
+        regexDoPadrao(padrao)
+      } catch (e) {
+        falhar(`'rotulos_sem_area.ignorar' com expressão inválida ${repr(padrao)}: ${(e as Error).message}`)
+      }
+    }
+  }
+  const descartados: unknown = obra.rotulos_descartados ?? []
+  if (!Array.isArray(descartados)) {
+    falhar('\'rotulos_descartados\' deve ser uma lista de {"pavimento", "nome_planta", "numero"}')
+  }
+  for (const d of descartados as unknown[]) {
+    if (!ehObjeto(d) || !['pavimento', 'nome_planta', 'numero'].every((c) => c in d)) {
+      falhar(`'rotulos_descartados' com entrada incompleta: ${JSON.stringify(d)}`)
+    }
+    const r = d as unknown as RotuloDescartado
+    if (!codigos.includes(r.pavimento)) falhar(`'rotulos_descartados' em pavimento desconhecido: ${repr(r.pavimento)}`)
+    if (typeof r.nome_planta !== 'string' || !r.nome_planta) {
+      falhar(`'rotulos_descartados' com nome_planta inválido: ${JSON.stringify(d)}`)
+    }
+    const n: unknown = r.numero
+    if (n !== null && (typeof n !== 'number' || !Number.isInteger(n) || n < 1)) {
+      falhar(`'rotulos_descartados' com numero inválido (inteiro >= 1 ou null): ${JSON.stringify(d)}`)
     }
   }
 }
@@ -244,6 +304,84 @@ export function parearRotulos(spans: Span[]): { pares: Par[]; orfas: string[] } 
     pares.push({ nome: n, area: a })
   }
   return { pares, orfas }
+}
+
+export interface RotuloSelecionado {
+  span: Span
+  numero: number | null
+}
+
+/** Span na horizontal com o centro do bbox dentro do recorte e fora de todas as máscaras (modo nome). */
+export function spanHorizontalNoRecorte(s: Span, largura: number, altura: number, prancha: Prancha): boolean {
+  const d = s.direction ?? [1, 0]
+  if (d[0] !== 1 || d[1] !== 0) return false
+  const [rx0, ry0, rx1, ry1] = prancha.recorte_edificio
+  const cx = centroX(s.bbox) / largura
+  const cy = (s.bbox[1] + s.bbox[3]) / 2 / altura
+  if (!(rx0 <= cx && cx <= rx1 && ry0 <= cy && cy <= ry1)) return false
+  return !(prancha.mascaras ?? []).some(({ retangulo: m }) => m[0] <= cx && cx <= m[2] && m[1] <= cy && cy <= m[3])
+}
+
+/**
+ * Modo nome (planta sem área): seleciona e numera os rótulos de ambiente (ver o Python).
+ * Candidatos: spans na horizontal, com o tamanho de `config.tamanho` (±0,05 pt), centro dentro
+ * do recorte e fora das máscaras e texto que não casa nenhum padrão de `config.ignorar`.
+ * Duplicatas exatas contam uma vez; a ordem é a de leitura (linhas de 2 pt no topo, depois x).
+ * `numero` é 1..n para nomes repetidos e `null` para nome único.
+ */
+export function selecionarRotulosNome(
+  spans: Span[],
+  largura: number,
+  altura: number,
+  prancha: Prancha,
+  config: RotulosSemArea,
+): RotuloSelecionado[] {
+  const tamanho = Number(config.tamanho)
+  const padroes = (config.ignorar ?? []).map(regexDoPadrao)
+  const candidatos: Span[] = []
+  for (const s of spans) {
+    if (!spanHorizontalNoRecorte(s, largura, altura, prancha)) continue
+    if (Math.abs(s.size - tamanho) > TOLERANCIA_TAMANHO) continue
+    const b = s.bbox
+    if (padroes.some((p) => p.test(s.text))) continue
+    if (candidatos.some((c) => c.text === s.text && c.bbox.every((x, i) => Math.abs(x - b[i]) <= TOLERANCIA_DUPLICATA))) {
+      continue
+    }
+    candidatos.push(s)
+  }
+
+  const ordenados: Span[] = []
+  let linha: Span[] = []
+  let topo = 0
+  const fecharLinha = () => ordenados.push(...[...linha].sort((a, b) => a.bbox[0] - b.bbox[0]))
+  for (const s of [...candidatos].sort((a, b) => a.bbox[1] - b.bbox[1])) {
+    if (linha.length && s.bbox[1] - topo <= TOLERANCIA_LINHA) {
+      linha.push(s)
+      continue
+    }
+    fecharLinha()
+    linha = [s]
+    topo = s.bbox[1]
+  }
+  fecharLinha()
+
+  const totais = new Map<string, number>()
+  for (const s of ordenados) totais.set(s.text, (totais.get(s.text) ?? 0) + 1)
+  const vistos = new Map<string, number>()
+  return ordenados.map((s) => {
+    const n = (vistos.get(s.text) ?? 0) + 1
+    vistos.set(s.text, n)
+    return { span: s, numero: totais.get(s.text)! > 1 ? n : null }
+  })
+}
+
+/** Chave de `renomear`/`rotulos_descartados` no modo nome, como a tupla do Python. */
+function reprChaveNome(pav: string, nome: string, numero: number | null): string {
+  return `(${repr(pav)}, ${repr(nome)}, ${numero === null ? 'None' : numero})`
+}
+
+function chaveNome(pav: string, nome: string, numero: number | null | undefined): string {
+  return JSON.stringify([pav, nome, numero ?? null])
 }
 
 function areaArred(valor: number | null | undefined): number | null {
@@ -622,6 +760,141 @@ function aplicarAjustes(obra: ObraConfig, ambientes: AmbienteTrabalho[], revisar
   }
 }
 
+/** Acrescenta os ambientes manuais do pavimento e calcula os ids. */
+/**
+ * Nome provisório "<nome> <número>" dos ambientes de nome repetido. Se coincidir (pelo slug) com o
+ * de outro ambiente rotulado do pavimento ou com um provisório anterior — ex.: dois "BHO. PCD"
+ * (1 e 2) e um rótulo "BHO. PCD 2" —, recebe uma letra (2b, 2c...) e um aviso em `revisar`, em vez
+ * de duplicar o id e parar a extração (ver `aplicar_nomes_provisorios` no Python).
+ */
+function aplicarNomesProvisorios(
+  itens: AmbienteTrabalho[],
+  provisorios: [AmbienteTrabalho, number][],
+  pav: string,
+  revisar: ItemRevisar[],
+): void {
+  const marcados = new Set(provisorios.map(([item]) => item))
+  const ocupados = new Set(itens.filter((i) => !marcados.has(i)).map((i) => slug(i.nome_operacional)))
+  for (const [item, numero] of provisorios) {
+    const base = `${item.nome_operacional} ${numero}`
+    let nome = base
+    let letra = 'b'.charCodeAt(0)
+    while (ocupados.has(slug(nome))) {
+      nome = `${base}${String.fromCharCode(letra)}`
+      letra += 1
+    }
+    if (nome !== base) {
+      revisar.push({ pavimento: pav, motivo: 'nome provisório coincide com o de outro rótulo; letra acrescentada', nome })
+    }
+    item.nome_operacional = nome
+    ocupados.add(slug(nome))
+  }
+}
+
+function finalizarPavimento(obra: ObraConfig, pavCfg: PavimentoConfig, itens: AmbienteTrabalho[], revisar: ItemRevisar[]): void {
+  const pav = pavCfg.codigo
+  for (const manual of obra.ambientes_manuais ?? []) {
+    if (manual.pavimento !== pav) continue
+    itens.push({ id: '', ...ambienteManual(obra, pavCfg, manual) })
+    revisar.push({
+      pavimento: pav,
+      motivo: 'ambiente sem rótulo na planta; pino colocado à mão',
+      nome: manual.nome_operacional,
+    })
+  }
+  for (const item of itens) item.id = `${pav}-${slug(item.nome_operacional)}`
+}
+
+/** Ambientes de um pavimento no modo nome (`rotulos_sem_area`); ver o contrato. */
+function itensModoNome(
+  obra: ObraConfig,
+  pavCfg: PavimentoConfig,
+  pagina: PaginaLida,
+  nomesFixos: Record<string, string>,
+  categorias: Record<string, string>,
+  renomear: Map<string, string>,
+  renomearUsados: Set<string>,
+  descartar: Map<string, string>,
+  descartarUsados: Set<string>,
+  revisar: ItemRevisar[],
+): AmbienteTrabalho[] {
+  const pav = pavCfg.codigo
+  const w = pagina.largura
+  const h = pagina.altura
+  const prancha = pavCfg.prancha ?? obra.prancha
+  const rotulos = selecionarRotulosNome(pagina.spans, w, h, prancha, obra.rotulos_sem_area!)
+  if (rotulos.length === 0) {
+    revisar.push({ pavimento: pav, motivo: 'nenhum rótulo de ambiente com o tamanho e o filtro configurados' })
+  }
+  const itens: AmbienteTrabalho[] = []
+  for (const r of rotulos) {
+    const nome = r.span.text
+    const numero = r.numero
+    const nb = r.span.bbox
+    const chave = chaveNome(pav, nome, numero)
+    if (descartar.has(chave)) {
+      descartarUsados.add(chave)
+      continue
+    }
+    const item: AmbienteTrabalho = {
+      id: '',
+      pavimento: pav,
+      nome_planta: nome,
+      nome_operacional: nomeOperacional(nome, nomesFixos),
+      categoria: categoria(nome, categorias),
+      area_m2: null,
+      numero_rotulo: numero,
+      pdf: `${obra.pasta_pdf}/${pavCfg.pdf}`,
+      pagina: pavCfg.pagina ?? 1,
+      revisao: obra.revisao,
+      marcadores: [
+        {
+          x: arredondar(centroX(nb) / w, 6),
+          y: arredondar(nb[1] / h, 6),
+          rotulo_bbox: [
+            arredondar(nb[0] / w, 6),
+            arredondar(nb[1] / h, 6),
+            arredondar(nb[2] / w, 6),
+            arredondar(nb[3] / h, 6),
+          ],
+        },
+      ],
+    }
+    if (renomear.has(chave)) {
+      item.nome_operacional = renomear.get(chave)!
+      item._renomeado = true
+      renomearUsados.add(chave)
+    }
+    itens.push(item)
+  }
+
+  const porNome = new Map<string, AmbienteTrabalho[]>()
+  for (const item of itens) {
+    const g = porNome.get(item.nome_planta!) ?? []
+    g.push(item)
+    porNome.set(item.nome_planta!, g)
+  }
+  const provisorios: [AmbienteTrabalho, number][] = []
+  for (const grupo of porNome.values()) {
+    const semNome = grupo.filter((g) => !g._renomeado)
+    // Número original do rótulo: o código não muda se outro rótulo for descartado.
+    if (grupo.length >= 2 && semNome.length > 1) provisorios.push(...semNome.map((g): [AmbienteTrabalho, number] => [g, g.numero_rotulo!]))
+  }
+  aplicarNomesProvisorios(itens, provisorios, pav, revisar)
+  for (const grupo of porNome.values()) {
+    if (grupo.length < 2) continue
+    const semNome = grupo.filter((g) => !g._renomeado)
+    revisar.push({
+      pavimento: pav,
+      motivo: semNome.length
+        ? 'mesmo nome em vários rótulos (planta sem área); numerados pela posição'
+        : 'mesmo nome em vários rótulos (planta sem área); nomes definidos na configuração',
+      nomes: grupo.map((g) => g.nome_operacional),
+    })
+  }
+  return itens
+}
+
 /**
  * Conteúdo do `ambientes.json` a partir da configuração e dos spans (ver `extrair` no Python).
  * `paginas` mapeia o código do pavimento para `{largura, altura, spans}`.
@@ -633,13 +906,22 @@ export function extrair(
 ): ResultadoExtracao {
   const nomesFixos = obra.nomes_fixos ?? {}
   const categorias = obra.categorias ?? {}
+  const modoNome = Boolean(obra.rotulos_sem_area)
   const renomear = new Map<string, string>()
+  const legivel = new Map<string, string>()
   for (const r of obra.renomear ?? []) {
-    const chave = chaveRenomear(r.pavimento, r.nome_planta, r.area_m2)
-    if (renomear.has(chave)) falhar(`renomear repetido: ${chave}`)
+    const chave = modoNome ? chaveNome(r.pavimento, r.nome_planta, r.numero) : chaveRenomear(r.pavimento, r.nome_planta, r.area_m2)
+    const texto = modoNome ? reprChaveNome(r.pavimento, r.nome_planta, r.numero ?? null) : chave
+    if (renomear.has(chave)) falhar(`renomear repetido: ${texto}`)
     renomear.set(chave, r.nome_operacional)
+    legivel.set(chave, texto)
   }
   const renomearUsados = new Set<string>()
+  const descartar = new Map<string, string>()
+  for (const d of obra.rotulos_descartados ?? []) {
+    descartar.set(chaveNome(d.pavimento, d.nome_planta, d.numero), reprChaveNome(d.pavimento, d.nome_planta, d.numero))
+  }
+  const descartarUsados = new Set<string>()
 
   const pavimentos = pavimentosOrdenados(obra)
   const ambientes: AmbienteTrabalho[] = []
@@ -651,6 +933,14 @@ export function extrair(
     if (!pagina) falhar(`sem a página do pavimento '${pav}'`)
     const w = pagina.largura
     const h = pagina.altura
+    if (modoNome) {
+      const itensNome = itensModoNome(
+        obra, pavCfg, pagina, nomesFixos, categorias, renomear, renomearUsados, descartar, descartarUsados, revisar,
+      )
+      finalizarPavimento(obra, pavCfg, itensNome, revisar)
+      ambientes.push(...itensNome)
+      continue
+    }
     const { pares, orfas } = parearRotulos(pagina.spans)
     for (const texto of orfas) revisar.push({ pavimento: pav, motivo: 'área sem nome acima', rotulo: texto })
 
@@ -708,6 +998,7 @@ export function extrair(
       g.push(item)
       porNome.set(item.nome_planta!, g)
     }
+    const provisorios: [AmbienteTrabalho, number][] = []
     for (const grupo of porNome.values()) {
       if (grupo.length <= 1) continue
       grupo.sort((a, b) => {
@@ -716,11 +1007,12 @@ export function extrair(
         return na - nb2 || (a.area_m2 ?? 0) - (b.area_m2 ?? 0)
       })
       const semNome = grupo.filter((g) => !g._renomeado)
-      if (semNome.length > 1) {
-        semNome.forEach((item, k) => {
-          item.nome_operacional = `${item.nome_operacional} ${k + 1}`
-        })
-      }
+      if (semNome.length > 1) semNome.forEach((item, k) => provisorios.push([item, k + 1]))
+    }
+    aplicarNomesProvisorios(itens, provisorios, pav, revisar)
+    for (const grupo of porNome.values()) {
+      if (grupo.length <= 1) continue
+      const semNome = grupo.filter((g) => !g._renomeado)
       revisar.push({
         pavimento: pav,
         motivo: semNome.length
@@ -745,23 +1037,23 @@ export function extrair(
         })
       }
     }
-    for (const manual of obra.ambientes_manuais ?? []) {
-      if (manual.pavimento !== pav) continue
-      itens.push({ id: '', ...ambienteManual(obra, pavCfg, manual) })
-      revisar.push({
-        pavimento: pav,
-        motivo: 'ambiente sem rótulo na planta; pino colocado à mão',
-        nome: manual.nome_operacional,
-      })
-    }
-    for (const item of itens) item.id = `${pav}-${slug(item.nome_operacional)}`
+    finalizarPavimento(obra, pavCfg, itens, revisar)
     ambientes.push(...itens)
   }
 
   const herdados = aplicarManterCodigo(ambientes, obra.manter_codigo ?? {}, base)
 
+  const naoDescartados = modoNome ? [...descartar.keys()].filter((k) => !descartarUsados.has(k)) : []
+  if (naoDescartados.length) {
+    const textos = naoDescartados.map((k) => descartar.get(k)!).sort()
+    falhar(`'rotulos_descartados' sem rótulo correspondente na planta: [${textos.join(', ')}]`)
+  }
+
   const naoUsados = [...renomear.keys()].filter((k) => !renomearUsados.has(k)).sort()
-  if (naoUsados.length) falhar(`'renomear' sem ambiente correspondente na planta: ${naoUsados.join(', ')}`)
+  if (naoUsados.length) {
+    const lista = modoNome ? `[${naoUsados.map((k) => legivel.get(k)!).sort().join(', ')}]` : naoUsados.join(', ')
+    falhar(`'renomear' sem ambiente correspondente na planta: ${lista}`)
+  }
 
   const ids = ambientes.map((a) => a.id)
   const duplicados = [...new Set(ids.filter((i, k) => ids.indexOf(i) !== k))].sort()
@@ -783,6 +1075,7 @@ export function extrair(
       nome_planta: a.nome_planta,
       categoria: a.categoria,
       area_m2: a.area_m2,
+      ...(modoNome ? { numero_rotulo: a.numero_rotulo ?? null } : {}),
       pdf: a.pdf,
       pagina: a.pagina,
       revisao: a.revisao,

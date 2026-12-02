@@ -167,6 +167,24 @@ describe('revisões (tests/test_revisoes.py)', () => {
 })
 
 describe('regras do extrator (tests/test_ambientes.py)', () => {
+  it('nome provisório que coincide com outro rótulo ganha letra', () => {
+    // Rancho DE014: dois "BHO. PCD" (3,08 e 3,25 m²) e um rótulo próprio "BHO. PCD 2".
+    const res = extrair(
+      obraSintetica(),
+      paginas(['BHO. PCD', '3.25', 100, 100], ['BHO. PCD', '3.08', 400, 100], ['BHO. PCD 2', '4.94', 700, 100]),
+      null,
+    )
+    const nomes = Object.fromEntries(res.ambientes.map((a) => [a.area_m2, a.nome_operacional]))
+    expect(nomes).toEqual({ 3.08: 'Bho. pcd 1', 3.25: 'Bho. pcd 2b', 4.94: 'Bho. pcd 2' })
+    expect(new Set(res.ambientes.map((a) => a.id)).size).toBe(3)
+    expect(res.revisar).toContainEqual({
+      pavimento: 'terreo',
+      motivo: 'nome provisório coincide com o de outro rótulo; letra acrescentada',
+      nome: 'Bho. pcd 2b',
+    })
+    expect(res.revisar.find((r) => r.motivo.startsWith('mesmo nome'))?.nomes).toEqual(['Bho. pcd 1', 'Bho. pcd 2b'])
+  })
+
   it.each([
     ['APTO. 101', 'Apto. 101'],
     ['APTO. AUTORIDADES (1)', 'Apto. Autoridades 1'],

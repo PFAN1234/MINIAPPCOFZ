@@ -3,12 +3,12 @@
  * categoria, arrastar pinos, acrescentar ou remover pinos, incluir ambiente sem rótulo clicando
  * na planta. Os casos de "revisar" do extrator ficam destacados.
  */
-import { useMemo, useState, type PointerEvent as EventoPonteiro } from "react";
+import { useMemo, useState, type PointerEvent as EventoPonteiro, type ReactNode } from "react";
 import { SelectCategoria } from "../../../../admin/componentes.tsx";
 import { ehManual } from '@modules/plantas/domain/editor.ts';
 import type { ImagemCalculada } from '@modules/plantas/domain/plantas.ts';
 import type { PaginaAberta } from '@modules/plantas/application/ports/ServicoPdfPort.port.ts';
-import type { Ambiente, ItemRevisar, Retangulo } from '@modules/plantas/domain/tipos.ts';
+import type { Ambiente, ItemRevisar, Retangulo, RotuloDescartado } from '@modules/plantas/domain/tipos.ts';
 import { pontoNormalizado, svgDoEvento, usePrevia } from "./Recorte.tsx";
 
 export interface AcoesAmbientes {
@@ -20,6 +20,8 @@ export interface AcoesAmbientes {
   adicionarPino(a: Ambiente, x: number, y: number): void;
   incluir(nome: string, cat: string, x: number, y: number): void;
   removerManual(a: Ambiente): void;
+  descartarRotulo(a: Ambiente): void;
+  restaurarRotulo(d: RotuloDescartado): void;
 }
 
 function NomeEditavel({
@@ -75,6 +77,9 @@ export default function Ambientes({
   ignorados,
   ajustados,
   acoes,
+  painel,
+  modoNome = false,
+  descartados = [],
 }: {
   pagina: PaginaAberta;
   imagem: ImagemCalculada;
@@ -85,6 +90,12 @@ export default function Ambientes({
   ignorados: string[];
   ajustados: Set<string>;
   acoes: AcoesAmbientes;
+  /** Painel "Rótulos sem área", mostrado no topo. */
+  painel?: ReactNode;
+  /** Modo nome (planta sem área) ligado: linhas rotuladas ganham "Descartar rótulo". */
+  modoNome?: boolean;
+  /** Rótulos descartados deste pavimento. */
+  descartados?: RotuloDescartado[];
 }) {
   const { imagem, erro } = usePrevia(
     () => pagina.recorte(img, mascaras),
@@ -204,6 +215,7 @@ export default function Ambientes({
   return (
     <section aria-labelledby="titulo-ambientes">
       <h2 id="titulo-ambientes">Ambientes</h2>
+      {painel}
       {revisar.length > 0 && (
         <details className="adm-alerta adm-alerta-aviso" open>
           <summary>{revisar.length} caso(s) para conferir</summary>
@@ -324,6 +336,20 @@ export default function Ambientes({
                           Voltar pinos ao rótulo
                         </button>
                       )}
+                      {modoNome && a.nome_planta !== null && (
+                        <>
+                          {a.numero_rotulo != null && (
+                            <span className="adm-dica"> nº {a.numero_rotulo} </span>
+                          )}
+                          <button
+                            type="button"
+                            className="adm-botao adm-botao-discreto adm-botao-mini"
+                            onClick={() => acoes.descartarRotulo(a)}
+                          >
+                            Descartar rótulo
+                          </button>
+                        </>
+                      )}
                       {ehManual(a) && (
                         <button
                           type="button"
@@ -339,6 +365,26 @@ export default function Ambientes({
               })}
             </tbody>
           </table>
+          {descartados.length > 0 && (
+            <div>
+              <h3>Rótulos descartados</h3>
+              <ul>
+                {descartados.map((d) => (
+                  <li key={`${d.nome_planta}-${d.numero ?? ""}`}>
+                    {d.nome_planta}
+                    {d.numero != null ? ` (nº ${d.numero})` : ""}{" "}
+                    <button
+                      type="button"
+                      className="adm-botao adm-botao-discreto adm-botao-mini"
+                      onClick={() => acoes.restaurarRotulo(d)}
+                    >
+                      Restaurar
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <p className="adm-dica">
             A categoria de um ambiente rotulado vale para todos os rótulos com o
             mesmo nome na planta. Renomear um ambiente já publicado mantém o

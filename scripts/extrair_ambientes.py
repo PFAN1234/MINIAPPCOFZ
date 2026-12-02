@@ -35,7 +35,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 AREA_RE = re.compile(r"^A=\s*(?P<valor>[\d.,]+|Não incluso)\s*m²$")
-REVISAO_RE = re.compile(r"-(R\d+)\.pdf$", re.I)
+# Revisão no nome do arquivo; aceita sufixo de cópia: -R08_1.pdf, -R08 (1).pdf, -R08-1.pdf.
+REVISAO_RE = re.compile(r"-(R\d+)(?:[_ -]\(?\d+\)?)?\.pdf$", re.I)
 SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 STATUS_VALIDOS = {"revisado", "aguardando_revisao_humana"}
 
@@ -43,6 +44,11 @@ STATUS_VALIDOS = {"revisado", "aguardando_revisao_humana"}
 # o bbox do nome sobrepõe a área em ~1 pt; o centro horizontal coincide.
 GAP_MIN, GAP_MAX = -4.0, 8.0
 DESVIO_CENTRO_MAX = 25.0
+
+# Modo "nome" (plantas sem área): tolerâncias em pontos PDF.
+TOLERANCIA_TAMANHO = 0.05   # |size - tamanho| do rótulo
+TOLERANCIA_DUPLICATA = 1.0  # bbox de duas cópias exatas do mesmo texto
+TOLERANCIA_LINHA = 2.0      # topos de rótulos da mesma linha
 
 # Distâncias normalizadas na página (0–1) entre pinos de duas versões da lista.
 # Acima de LIMIAR_DESLOCAMENTO o pino entra em ``diferencas.marcador_deslocado``;
@@ -98,6 +104,7 @@ def validar_obra(obra: dict, slug: str | None = None) -> None:
             x, y = ponto.get("x"), ponto.get("y")
             if not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in (x, y)):
                 raise SystemExit(f"marcador do ambiente manual fora de 0–1: {manual['nome_operacional']!r}")
+    validar_rotulos_sem_area(obra, codigos)
     manter = obra.get("manter_codigo", {})
     if not isinstance(manter, dict) or not all(
             isinstance(k, str) and isinstance(v, str) and k and v for k, v in manter.items()):
@@ -109,6 +116,38 @@ def validar_obra(obra: dict, slug: str | None = None) -> None:
         if revisao_humana.get("revisao_planta") != obra["revisao"]:
             raise SystemExit("a revisão humana foi feita em outra revisão da planta: "
                              "volte o status para 'aguardando_revisao_humana' e confira de novo")
+
+
+def validar_rotulos_sem_area(obra: dict, codigos: list[str]) -> None:
+    """Valida ``rotulos_sem_area`` (modo nome) e ``rotulos_descartados``."""
+    config = obra.get("rotulos_sem_area")
+    if config is not None:
+        if not isinstance(config, dict):
+            raise SystemExit("'rotulos_sem_area' deve ser um objeto {\"tamanho\", \"ignorar\"}")
+        tamanho = config.get("tamanho")
+        if isinstance(tamanho, bool) or not isinstance(tamanho, (int, float)) or not tamanho > 0:
+            raise SystemExit(f"'rotulos_sem_area.tamanho' deve ser um número maior que 0: {tamanho!r}")
+        ignorar = config.get("ignorar", [])
+        if not isinstance(ignorar, list) or not all(isinstance(p, str) for p in ignorar):
+            raise SystemExit("'rotulos_sem_area.ignorar' deve ser uma lista de expressões regulares (texto)")
+        for padrao in ignorar:
+            try:
+                re.compile(padrao)
+            except re.error as e:
+                raise SystemExit(f"'rotulos_sem_area.ignorar' com expressão inválida {padrao!r}: {e}")
+    descartados = obra.get("rotulos_descartados", [])
+    if not isinstance(descartados, list):
+        raise SystemExit("'rotulos_descartados' deve ser uma lista de {\"pavimento\", \"nome_planta\", \"numero\"}")
+    for d in descartados:
+        if not isinstance(d, dict) or not all(c in d for c in ("pavimento", "nome_planta", "numero")):
+            raise SystemExit(f"'rotulos_descartados' com entrada incompleta: {d!r}")
+        if d["pavimento"] not in codigos:
+            raise SystemExit(f"'rotulos_descartados' em pavimento desconhecido: {d['pavimento']!r}")
+        if not isinstance(d["nome_planta"], str) or not d["nome_planta"]:
+            raise SystemExit(f"'rotulos_descartados' com nome_planta inválido: {d!r}")
+        n = d["numero"]
+        if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
+            raise SystemExit(f"'rotulos_descartados' com numero inválido (inteiro >= 1 ou null): {d!r}")
 
 
 def pavimentos_ordenados(obra: dict) -> list[dict]:
@@ -241,6 +280,68 @@ def parear_rotulos(spans: list[dict]) -> tuple[list[dict], list[str]]:
         usados.add(i)
         pares.append({"nome": n, "area": a})
     return pares, orfas
+
+
+def selecionar_rotulos_nome(spans: list[dict], largura: float, altura: float,
+                            prancha: dict, config: dict) -> list[dict]:
+    """Modo nome (planta sem área): seleciona e numera os rótulos de ambiente.
+
+    Candidatos: spans na horizontal, com o tamanho de ``config["tamanho"]`` (±0,05 pt),
+    centro dentro do recorte e fora das máscaras (coordenadas normalizadas) e texto
+    que não casa nenhum padrão de ``config["ignorar"]``. Duplicatas exatas contam uma
+    vez; a ordem é a de leitura (linhas com tolerância de 2 pt no topo, depois x).
+    Devolve ``[{"span", "numero"}]`` na ordem, com ``numero`` 1..n para nomes repetidos
+    e ``None`` para nome único. Função pura.
+    """
+    tamanho = float(config["tamanho"])
+    padroes = [re.compile(p) for p in config.get("ignorar", [])]
+    rx0, ry0, rx1, ry1 = prancha["recorte_edificio"]
+    mascaras = [m["retangulo"] for m in prancha.get("mascaras", [])]
+
+    candidatos: list[dict] = []
+    for s in spans:
+        if list(s.get("direction", [1.0, 0.0])) != [1.0, 0.0]:
+            continue
+        if abs(s["size"] - tamanho) > TOLERANCIA_TAMANHO:
+            continue
+        b = s["bbox"]
+        cx, cy = centro_x(b) / largura, (b[1] + b[3]) / 2 / altura
+        if not (rx0 <= cx <= rx1 and ry0 <= cy <= ry1):
+            continue
+        if any(m[0] <= cx <= m[2] and m[1] <= cy <= m[3] for m in mascaras):
+            continue
+        if any(p.fullmatch(s["text"]) for p in padroes):
+            continue
+        if any(c["text"] == s["text"]
+               and all(abs(x - y) <= TOLERANCIA_DUPLICATA for x, y in zip(c["bbox"], b))
+               for c in candidatos):
+            continue
+        candidatos.append(s)
+
+    ordenados: list[dict] = []
+    linha: list[dict] = []
+    topo = 0.0
+    for s in sorted(candidatos, key=lambda c: c["bbox"][1]):
+        if linha and s["bbox"][1] - topo <= TOLERANCIA_LINHA:
+            linha.append(s)
+            continue
+        ordenados.extend(sorted(linha, key=lambda c: c["bbox"][0]))
+        linha, topo = [s], s["bbox"][1]
+    ordenados.extend(sorted(linha, key=lambda c: c["bbox"][0]))
+
+    totais: dict[str, int] = {}
+    for s in ordenados:
+        totais[s["text"]] = totais.get(s["text"], 0) + 1
+    vistos: dict[str, int] = {}
+    saida = []
+    for s in ordenados:
+        vistos[s["text"]] = vistos.get(s["text"], 0) + 1
+        saida.append({"span": s, "numero": vistos[s["text"]] if totais[s["text"]] > 1 else None})
+    return saida
+
+
+def _chave_renomear_nome(pav: str, nome: str, numero: int | None) -> tuple:
+    return (pav, nome, numero)
 
 
 def _chave_renomear(pav: str, nome: str, area: float | None) -> tuple:
@@ -568,6 +669,106 @@ def relatorio_diferencas(dif: dict, slug: str) -> list[str]:
     return linhas
 
 
+def aplicar_nomes_provisorios(itens: list[dict], provisorios: list[tuple[dict, int]], pav: str,
+                              revisar: list[dict]) -> None:
+    """Dá o nome provisório "<nome> <número>" aos ambientes de nome repetido.
+
+    Se o nome coincidir (pelo slug) com o de outro ambiente rotulado do pavimento ou com um
+    provisório anterior — ex.: dois "BHO. PCD" (1 e 2) e um rótulo "BHO. PCD 2" —, recebe uma
+    letra (2b, 2c...) e um aviso em ``revisar``, em vez de duplicar o id e parar a extração.
+    """
+    marcados = {id(item) for item, _ in provisorios}
+    ocupados = {slug(i["nome_operacional"]) for i in itens if id(i) not in marcados}
+    for item, numero in provisorios:
+        base = f"{item['nome_operacional']} {numero}"
+        nome, letra = base, ord("b")
+        while slug(nome) in ocupados:
+            nome, letra = f"{base}{chr(letra)}", letra + 1
+        if nome != base:
+            revisar.append({"pavimento": pav,
+                            "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
+                            "nome": nome})
+        item["nome_operacional"] = nome
+        ocupados.add(slug(nome))
+
+
+def _finalizar_pavimento(obra: dict, pav_cfg: dict, itens: list[dict], revisar: list[dict]) -> None:
+    """Acrescenta os ambientes manuais do pavimento e calcula os ids."""
+    pav = pav_cfg["codigo"]
+    for manual in obra.get("ambientes_manuais", []):
+        if manual["pavimento"] != pav:
+            continue
+        itens.append(ambiente_manual(obra, pav_cfg, manual))
+        revisar.append({
+            "pavimento": pav,
+            "motivo": "ambiente sem rótulo na planta; pino colocado à mão",
+            "nome": manual["nome_operacional"],
+        })
+    for item in itens:
+        item["id"] = f"{pav}-{slug(item['nome_operacional'])}"
+
+
+def _itens_modo_nome(obra: dict, pav_cfg: dict, pagina: dict, nomes_fixos: dict, categorias: dict,
+                     renomear: dict, renomear_usados: set, descartar: set, descartar_usados: set,
+                     revisar: list[dict]) -> list[dict]:
+    """Ambientes de um pavimento no modo nome (``rotulos_sem_area``); ver o contrato."""
+    pav = pav_cfg["codigo"]
+    w, h = pagina["largura"], pagina["altura"]
+    prancha = pav_cfg.get("prancha") or obra["prancha"]
+    rotulos = selecionar_rotulos_nome(pagina["spans"], w, h, prancha, obra["rotulos_sem_area"])
+    if not rotulos:
+        revisar.append({"pavimento": pav,
+                        "motivo": "nenhum rótulo de ambiente com o tamanho e o filtro configurados"})
+    itens = []
+    for r in rotulos:
+        nome, numero, nb = r["span"]["text"], r["numero"], r["span"]["bbox"]
+        chave = (pav, nome, numero)
+        if chave in descartar:
+            descartar_usados.add(chave)
+            continue
+        item = {
+            "pavimento": pav,
+            "nome_planta": nome,
+            "nome_operacional": nome_operacional(nome, nomes_fixos),
+            "categoria": categoria(nome, categorias),
+            "area_m2": None,
+            "numero_rotulo": numero,
+            "pdf": f"{obra['pasta_pdf']}/{pav_cfg['pdf']}",
+            "pagina": pav_cfg.get("pagina", 1),
+            "revisao": obra["revisao"],
+            "marcadores": [{
+                "x": round(centro_x(nb) / w, 6),
+                "y": round(nb[1] / h, 6),
+                "rotulo_bbox": [round(nb[0] / w, 6), round(nb[1] / h, 6),
+                                round(nb[2] / w, 6), round(nb[3] / h, 6)],
+            }],
+        }
+        if chave in renomear:
+            item["nome_operacional"] = renomear[chave]
+            item["_renomeado"] = True
+            renomear_usados.add(chave)
+        itens.append(item)
+
+    por_nome: dict[str, list[dict]] = {}
+    for item in itens:
+        por_nome.setdefault(item["nome_planta"], []).append(item)
+    provisorios: list[tuple[dict, int]] = []
+    for grupo in por_nome.values():
+        sem_nome = [g for g in grupo if not g.get("_renomeado")]
+        if len(grupo) >= 2 and len(sem_nome) > 1:
+            # Número original do rótulo: o código não muda se outro rótulo for descartado.
+            provisorios.extend((g, g["numero_rotulo"]) for g in sem_nome)
+    aplicar_nomes_provisorios(itens, provisorios, pav, revisar)
+    for grupo in por_nome.values():
+        if len(grupo) < 2:
+            continue
+        sem_nome = [g for g in grupo if not g.get("_renomeado")]
+        motivo = ("mesmo nome em vários rótulos (planta sem área); numerados pela posição" if sem_nome
+                  else "mesmo nome em vários rótulos (planta sem área); nomes definidos na configuração")
+        revisar.append({"pavimento": pav, "motivo": motivo, "nomes": [g["nome_operacional"] for g in grupo]})
+    return itens
+
+
 def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> dict:
     """Monta o conteúdo de ``ambientes.json`` a partir da configuração e dos spans.
 
@@ -578,13 +779,19 @@ def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> d
     """
     nomes_fixos = obra.get("nomes_fixos", {})
     categorias = obra.get("categorias", {})
+    modo_nome = bool(obra.get("rotulos_sem_area"))
     renomear = {}
     for r in obra.get("renomear", []):
-        chave = _chave_renomear(r["pavimento"], r["nome_planta"], r["area_m2"])
+        if modo_nome:
+            chave = _chave_renomear_nome(r["pavimento"], r["nome_planta"], r.get("numero"))
+        else:
+            chave = _chave_renomear(r["pavimento"], r["nome_planta"], r["area_m2"])
         if chave in renomear:
             raise SystemExit(f"renomear repetido: {chave}")
         renomear[chave] = r["nome_operacional"]
     renomear_usados: set[tuple] = set()
+    descartar = {(d["pavimento"], d["nome_planta"], d["numero"]) for d in obra.get("rotulos_descartados", [])}
+    descartar_usados: set[tuple] = set()
 
     pavimentos = pavimentos_ordenados(obra)
     ambientes: list[dict] = []
@@ -594,6 +801,12 @@ def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> d
         pdf = f"{obra['pasta_pdf']}/{pav_cfg['pdf']}"
         pagina = paginas[pav]
         w, h = pagina["largura"], pagina["altura"]
+        if modo_nome:
+            itens = _itens_modo_nome(obra, pav_cfg, pagina, nomes_fixos, categorias, renomear,
+                                     renomear_usados, descartar, descartar_usados, revisar)
+            _finalizar_pavimento(obra, pav_cfg, itens, revisar)
+            ambientes.extend(itens)
+            continue
         pares, orfas = parear_rotulos(pagina["spans"])
         for texto in orfas:
             revisar.append({"pavimento": pav, "motivo": "área sem nome acima", "rotulo": texto})
@@ -640,13 +853,17 @@ def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> d
         por_nome: dict[str, list[dict]] = {}
         for item in itens:
             por_nome.setdefault(item["nome_planta"], []).append(item)
-        for nome, grupo in por_nome.items():
+        provisorios: list[tuple[dict, int]] = []
+        for grupo in por_nome.values():
             if len(grupo) > 1:
                 grupo.sort(key=lambda g: (g["area_m2"] is None, g["area_m2"] or 0))
                 sem_nome = [g for g in grupo if not g.get("_renomeado")]
                 if len(sem_nome) > 1:
-                    for k, item in enumerate(sem_nome, start=1):
-                        item["nome_operacional"] = f"{item['nome_operacional']} {k}"
+                    provisorios.extend((item, k) for k, item in enumerate(sem_nome, start=1))
+        aplicar_nomes_provisorios(itens, provisorios, pav, revisar)
+        for nome, grupo in por_nome.items():
+            if len(grupo) > 1:
+                sem_nome = [g for g in grupo if not g.get("_renomeado")]
                 motivo = ("mesmo nome em ambientes diferentes; numerados provisoriamente" if sem_nome
                           else "mesmo nome em ambientes diferentes; nomes definidos na configuração")
                 revisar.append({
@@ -667,20 +884,14 @@ def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> d
                     "motivo": "área marcada como 'Não incluso' na planta",
                     "nome": item["nome_operacional"],
                 })
-        for manual in obra.get("ambientes_manuais", []):
-            if manual["pavimento"] != pav:
-                continue
-            itens.append(ambiente_manual(obra, pav_cfg, manual))
-            revisar.append({
-                "pavimento": pav,
-                "motivo": "ambiente sem rótulo na planta; pino colocado à mão",
-                "nome": manual["nome_operacional"],
-            })
-        for item in itens:
-            item["id"] = f"{pav}-{slug(item['nome_operacional'])}"
+        _finalizar_pavimento(obra, pav_cfg, itens, revisar)
         ambientes.extend(itens)
 
     herdados = aplicar_manter_codigo(ambientes, obra.get("manter_codigo", {}), base)
+
+    nao_descartados = sorted(descartar - descartar_usados, key=str) if modo_nome else []
+    if nao_descartados:
+        raise SystemExit(f"'rotulos_descartados' sem rótulo correspondente na planta: {nao_descartados}")
 
     nao_usados = sorted(set(renomear) - renomear_usados, key=str)
     if nao_usados:
@@ -704,6 +915,8 @@ def extrair(obra: dict, paginas: dict[str, dict], base: dict | None = None) -> d
     ambientes.sort(key=ordem)
     campos = ["id", "pavimento", "nome_operacional", "nome_planta", "categoria", "area_m2",
               "pdf", "pagina", "revisao", "marcadores"]
+    if modo_nome:
+        campos.insert(6, "numero_rotulo")
     ambientes_removidos, diferencas = comparar_com_base(obra, ambientes, herdados, base)
     return {
         "obra": obra["slug"],

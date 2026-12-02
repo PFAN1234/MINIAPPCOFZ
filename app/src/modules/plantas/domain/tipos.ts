@@ -39,13 +39,31 @@ export interface PavimentoConfig {
   ordem?: number
   pdf: string
   pagina?: number
+  /** Recorte e máscaras próprios do pavimento (têm prioridade sobre `obra.prancha`). */
+  prancha?: Prancha
 }
 
 export interface Renomear {
   pavimento: string
   nome_planta: string
-  area_m2: number | null
+  /** Só no modo área; no modo nome (`rotulos_sem_area`) é ignorado. */
+  area_m2?: number | null
+  /** Só no modo nome: número do rótulo (`null` = nome único na planta). */
+  numero?: number | null
   nome_operacional: string
+}
+
+/** Planta sem `A=xx m²` (modo nome): tamanho da fonte dos rótulos e textos a ignorar (regex do texto inteiro). */
+export interface RotulosSemArea {
+  tamanho: number
+  ignorar?: string[]
+}
+
+/** Rótulo que não é ambiente (ex.: segundo rótulo do mesmo cômodo); `numero` null = nome único. */
+export interface RotuloDescartado {
+  pavimento: string
+  nome_planta: string
+  numero: number | null
 }
 
 export interface AmbienteManual {
@@ -79,6 +97,8 @@ export interface ObraConfig {
   nomes_fixos?: Record<string, string>
   categorias?: Record<string, string>
   renomear?: Renomear[]
+  rotulos_sem_area?: RotulosSemArea | null
+  rotulos_descartados?: RotuloDescartado[]
   ambientes_manuais?: AmbienteManual[]
   manter_codigo?: Record<string, string>
   /** Só no site (o extrator Python ignora): pinos arrastados ou removidos no editor. */
@@ -100,6 +120,8 @@ export interface Ambiente {
   nome_planta: string | null
   categoria: string
   area_m2: number | null
+  /** Só no modo nome: número do rótulo entre os de mesmo nome (`null` = nome único). */
+  numero_rotulo?: number | null
   pdf: string
   pagina: number
   revisao: string

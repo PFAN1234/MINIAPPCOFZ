@@ -201,6 +201,20 @@ def test_nomes_repetidos_numerados_e_renomear_por_area():
     assert next(a for a in res["ambientes"] if a["nome_planta"] == "WC FEM")["categoria"] == "vestiario"
 
 
+def test_nome_provisorio_que_coincide_com_outro_rotulo_ganha_letra():
+    # Rancho DE014: dois "BHO. PCD" (3,08 e 3,25 m²) e um rótulo próprio "BHO. PCD 2".
+    spans = (_rotulo("BHO. PCD", "3.25", 100, 100) + _rotulo("BHO. PCD", "3.08", 400, 100)
+             + _rotulo("BHO. PCD 2", "4.94", 700, 100))
+    res = extrair_mod.extrair(_obra_sintetica(), _paginas(spans))
+    nomes = {a["area_m2"]: a["nome_operacional"] for a in res["ambientes"]}
+    assert nomes == {3.08: "Bho. pcd 1", 3.25: "Bho. pcd 2b", 4.94: "Bho. pcd 2"}
+    assert len({a["id"] for a in res["ambientes"]}) == 3
+    assert {"pavimento": "terreo", "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
+            "nome": "Bho. pcd 2b"} in res["revisar"]
+    grupo = next(r for r in res["revisar"] if r["motivo"].startswith("mesmo nome"))
+    assert grupo["nomes"] == ["Bho. pcd 1", "Bho. pcd 2b"]
+
+
 def test_renomear_sem_ambiente_falha():
     renomear = [{"pavimento": "terreo", "nome_planta": "CIRCULAÇÃO", "area_m2": 99.0, "nome_operacional": "X"}]
     with pytest.raises(SystemExit, match="renomear"):

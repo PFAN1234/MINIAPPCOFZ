@@ -15,6 +15,8 @@ import type { DadosEditorPlanta, PavimentoEditor } from '@modules/plantas/domain
 import {
   adicionarPino,
   confirmarMesmo,
+  definirRotulosSemArea,
+  descartarRotulo,
   desfazerMesmo,
   edicaoInicial,
   extrairPavimento,
@@ -26,6 +28,7 @@ import {
   removerPino,
   renomearAmbiente,
   restaurarPinos,
+  restaurarRotulo,
   revisaoDoNome,
   type EstadoEdicao,
   type Extracao,
@@ -37,6 +40,7 @@ import type { DocumentoPdf, PaginaAberta } from '@modules/plantas/application/po
 import { sha256Hex } from '@shared/infra/sha256.ts'
 import type { Ambiente } from '@modules/plantas/domain/tipos.ts'
 import Ambientes, { type AcoesAmbientes } from './Ambientes.tsx'
+import RotulosSemAreaPainel from './RotulosSemArea.tsx'
 import NovaRevisao from './NovaRevisao.tsx'
 import Recorte, { usePrevia } from './Recorte.tsx'
 import { useServicoPdf } from './servicoPdf.tsx'
@@ -197,7 +201,18 @@ function Editor({ dados, pav }: { dados: DadosEditorPlanta; pav: PavimentoEditor
     adicionarPino: (a, x, y) => editarDireto(() => adicionarPino(edicao, a, x, y)),
     incluir: (nome, cat, x, y) => editarDireto(() => incluirManual(edicao, pav.codigo, nome, cat, x, y)),
     removerManual: (a: Ambiente) => editar((e) => removerManual(e, a)),
+    descartarRotulo: (a) => editar((e) => descartarRotulo(e, a)),
+    restaurarRotulo: (d) => editar((e) => restaurarRotulo(e, d.pavimento, d.nome_planta, d.numero ?? null)),
   }
+
+  const painelRotulos = (p: PaginaAberta) => (
+    <RotulosSemAreaPainel
+      pagina={p}
+      prancha={edicao.prancha}
+      config={edicao.rotulos_sem_area}
+      onMudar={(c) => editar((e) => definirRotulosSemArea(e, c))}
+    />
+  )
 
   const liberadas = [true, !!pagina, !!pagina && !erroPrancha, !!extracao?.ok && !erroPrancha, !!extracao?.ok && !!calculada]
   const ajustados = useMemo(
@@ -285,6 +300,13 @@ function Editor({ dados, pav }: { dados: DadosEditorPlanta; pav: PavimentoEditor
           <Avancar disabled={!!erroPrancha} onClick={() => setEtapa(2)} />
         </>
       )}
+      {etapa === 2 && pagina && extracao?.erro && (
+        // Configuração inválida (ex.: padrão ruim vindo do banco): o painel continua para corrigir.
+        <section aria-labelledby="titulo-ambientes">
+          <h2 id="titulo-ambientes">Ambientes</h2>
+          {painelRotulos(pagina)}
+        </section>
+      )}
       {etapa === 2 && pagina && extracao?.ok && calculada && (
         <>
           <Ambientes
@@ -297,6 +319,9 @@ function Editor({ dados, pav }: { dados: DadosEditorPlanta; pav: PavimentoEditor
             ignorados={extracao.ok.ignorados}
             ajustados={ajustados}
             acoes={acoes}
+            painel={painelRotulos(pagina)}
+            modoNome={!!edicao.rotulos_sem_area}
+            descartados={edicao.rotulos_descartados.filter((d) => d.pavimento === pav.codigo)}
           />
           <Avancar onClick={() => setEtapa(3)} />
         </>
