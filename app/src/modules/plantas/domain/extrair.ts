@@ -761,6 +761,36 @@ function aplicarAjustes(obra: ObraConfig, ambientes: AmbienteTrabalho[], revisar
 }
 
 /** Acrescenta os ambientes manuais do pavimento e calcula os ids. */
+/**
+ * Nome provisório "<nome> <número>" dos ambientes de nome repetido. Se coincidir (pelo slug) com o
+ * de outro ambiente rotulado do pavimento ou com um provisório anterior — ex.: dois "BHO. PCD"
+ * (1 e 2) e um rótulo "BHO. PCD 2" —, recebe uma letra (2b, 2c...) e um aviso em `revisar`, em vez
+ * de duplicar o id e parar a extração (ver `aplicar_nomes_provisorios` no Python).
+ */
+function aplicarNomesProvisorios(
+  itens: AmbienteTrabalho[],
+  provisorios: [AmbienteTrabalho, number][],
+  pav: string,
+  revisar: ItemRevisar[],
+): void {
+  const marcados = new Set(provisorios.map(([item]) => item))
+  const ocupados = new Set(itens.filter((i) => !marcados.has(i)).map((i) => slug(i.nome_operacional)))
+  for (const [item, numero] of provisorios) {
+    const base = `${item.nome_operacional} ${numero}`
+    let nome = base
+    let letra = 'b'.charCodeAt(0)
+    while (ocupados.has(slug(nome))) {
+      nome = `${base}${String.fromCharCode(letra)}`
+      letra += 1
+    }
+    if (nome !== base) {
+      revisar.push({ pavimento: pav, motivo: 'nome provisório coincide com o de outro rótulo; letra acrescentada', nome })
+    }
+    item.nome_operacional = nome
+    ocupados.add(slug(nome))
+  }
+}
+
 function finalizarPavimento(obra: ObraConfig, pavCfg: PavimentoConfig, itens: AmbienteTrabalho[], revisar: ItemRevisar[]): void {
   const pav = pavCfg.codigo
   for (const manual of obra.ambientes_manuais ?? []) {
@@ -844,34 +874,13 @@ function itensModoNome(
     g.push(item)
     porNome.set(item.nome_planta!, g)
   }
-  const provisorios: AmbienteTrabalho[] = []
+  const provisorios: [AmbienteTrabalho, number][] = []
   for (const grupo of porNome.values()) {
     const semNome = grupo.filter((g) => !g._renomeado)
-    if (grupo.length >= 2 && semNome.length > 1) provisorios.push(...semNome)
+    // Número original do rótulo: o código não muda se outro rótulo for descartado.
+    if (grupo.length >= 2 && semNome.length > 1) provisorios.push(...semNome.map((g): [AmbienteTrabalho, number] => [g, g.numero_rotulo!]))
   }
-  // Nome provisório ("<nome> <número original>"; o código não muda se outro rótulo for
-  // descartado). Se coincidir com o de outro rótulo (ex.: "BHO. PCD" nº 2 e o rótulo
-  // "BHO. PCD 2"), recebe uma letra (2b, 2c...) e um aviso, em vez de duplicar o id.
-  const marcados = new Set(provisorios)
-  const ocupados = new Set(itens.filter((i) => !marcados.has(i)).map((i) => slug(i.nome_operacional)))
-  for (const item of provisorios) {
-    const base = `${item.nome_operacional} ${item.numero_rotulo}`
-    let nome = base
-    let letra = 'b'.charCodeAt(0)
-    while (ocupados.has(slug(nome))) {
-      nome = `${base}${String.fromCharCode(letra)}`
-      letra += 1
-    }
-    if (nome !== base) {
-      revisar.push({
-        pavimento: pav,
-        motivo: 'nome provisório coincide com o de outro rótulo; letra acrescentada',
-        nome,
-      })
-    }
-    item.nome_operacional = nome
-    ocupados.add(slug(nome))
-  }
+  aplicarNomesProvisorios(itens, provisorios, pav, revisar)
   for (const grupo of porNome.values()) {
     if (grupo.length < 2) continue
     const semNome = grupo.filter((g) => !g._renomeado)
@@ -989,6 +998,7 @@ export function extrair(
       g.push(item)
       porNome.set(item.nome_planta!, g)
     }
+    const provisorios: [AmbienteTrabalho, number][] = []
     for (const grupo of porNome.values()) {
       if (grupo.length <= 1) continue
       grupo.sort((a, b) => {
@@ -997,11 +1007,12 @@ export function extrair(
         return na - nb2 || (a.area_m2 ?? 0) - (b.area_m2 ?? 0)
       })
       const semNome = grupo.filter((g) => !g._renomeado)
-      if (semNome.length > 1) {
-        semNome.forEach((item, k) => {
-          item.nome_operacional = `${item.nome_operacional} ${k + 1}`
-        })
-      }
+      if (semNome.length > 1) semNome.forEach((item, k) => provisorios.push([item, k + 1]))
+    }
+    aplicarNomesProvisorios(itens, provisorios, pav, revisar)
+    for (const grupo of porNome.values()) {
+      if (grupo.length <= 1) continue
+      const semNome = grupo.filter((g) => !g._renomeado)
       revisar.push({
         pavimento: pav,
         motivo: semNome.length

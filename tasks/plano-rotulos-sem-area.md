@@ -55,7 +55,8 @@ pareia nome + área e, sem área, não acha nenhum ambiente. Decisões do usuár
    provisório do pavimento ou por um provisório anterior na ordem de posição — ex.: "BHO. PCD" nº 2
    e o rótulo "BHO. PCD 2"), acrescentar letra: "2b", "2c"..., com o item de `revisar`
    `{"pavimento", "motivo": "nome provisório coincide com o de outro rótulo; letra acrescentada",
-   "nome"}` (antes dos itens de nomes repetidos). A extração nunca falha por isso.
+   "nome"}` (antes dos itens de nomes repetidos). A extração nunca falha por isso. A mesma regra vale no modo área (numeração pela área), corrigindo
+   a prancha DE014 do Rancho, que parava com `ids duplicados: ['terreo-bho-pcd-2']`.
 9. `revisar`, por nome com 2+ rótulos restantes: `{"pavimento", "motivo": "mesmo nome em vários
    rótulos (planta sem área); numerados pela posição", "nomes": [...]}`; nomes definidos na
    configuração: motivo "... ; nomes definidos na configuração". No modo nome **não** sai
