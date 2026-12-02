@@ -5,6 +5,8 @@
  * As edições viram campos da configuração, no formato do `obra.json`:
  * - renomear um ambiente rotulado → `renomear` (pavimento + nome na planta + área); se o
  *   ambiente já existe no banco, o código antigo fica em `manter_codigo`;
+ * - planta sem área (`rotulos_sem_area`, modo nome): `renomear` usa (pavimento, nome na planta, número do
+ *   rótulo) e `rotulos_descartados` tira da lista os rótulos que não são ambiente;
  * - categoria de um ambiente rotulado → `categorias` (vale para o nome na planta);
  * - ambiente sem rótulo → `ambientes_manuais` (com `marcadores` quando tiver mais de um pino);
  * - pino arrastado, acrescentado ou removido num ambiente rotulado → `marcadores_ajustados`
@@ -26,6 +28,8 @@ import {
   type Prancha,
   type Renomear,
   type ResultadoExtracao,
+  type RotuloDescartado,
+  type RotulosSemArea,
 } from './tipos.ts'
 
 export const PRANCHA_PADRAO: Prancha = { recorte_edificio: [0.02, 0.02, 0.98, 0.98], mascaras: [] }
@@ -50,6 +54,10 @@ export interface EstadoEdicao {
   nomes_fixos: Record<string, string>
   categorias: Record<string, string>
   renomear: Renomear[]
+  /** Rótulos que não são ambiente (só no modo nome). */
+  rotulos_descartados: RotuloDescartado[]
+  /** Configuração do modo nome (planta sem área) da obra inteira; `null` = modo área. */
+  rotulos_sem_area: RotulosSemArea | null
   ambientes_manuais: AmbienteManual[]
   manter_codigo: Record<string, string>
   marcadores_ajustados: Record<string, AjusteMarcadores>
@@ -77,6 +85,8 @@ export function edicaoInicial(dados: DadosEditorPlanta, pav: string): EstadoEdic
     nomes_fixos: copia(c.nomes_fixos ?? {}),
     categorias: copia(c.categorias ?? {}),
     renomear: copia(c.renomear ?? []),
+    rotulos_descartados: copia(c.rotulos_descartados ?? []),
+    rotulos_sem_area: copia(c.rotulos_sem_area ?? null),
     ambientes_manuais: copia(c.ambientes_manuais ?? []),
     manter_codigo: copia(c.manter_codigo ?? {}),
     marcadores_ajustados: copia(c.marcadores_ajustados ?? {}),
@@ -138,6 +148,8 @@ export function configDoPavimento(dados: DadosEditorPlanta, pav: string, e: Esta
     nomes_fixos: e.nomes_fixos,
     categorias: e.categorias,
     renomear: e.renomear.filter((r) => r.pavimento === pav),
+    rotulos_sem_area: copia(e.rotulos_sem_area),
+    rotulos_descartados: e.rotulos_descartados.filter((d) => d.pavimento === pav),
     ambientes_manuais: e.ambientes_manuais.filter((m) => m.pavimento === pav),
     manter_codigo: Object.fromEntries(Object.entries(e.manter_codigo).filter(([, v]) => doPavimento(dados, pav, v))),
     marcadores_ajustados: Object.fromEntries(
@@ -155,6 +167,10 @@ export interface Extracao {
   ignorados: string[]
 }
 
+function descricaoRotulo(nome: string, numero: number | null | undefined): string {
+  return numero === null || numero === undefined ? `"${nome}"` : `"${nome}" (rótulo nº ${numero})`
+}
+
 /**
  * Extrai os ambientes do pavimento. Entradas antigas que não batem mais com a planta
  * (`renomear` de outra área, `manter_codigo` de um nome que mudou, pinos de outro código)
@@ -164,16 +180,45 @@ export function extrairPavimento(dados: DadosEditorPlanta, pav: string, e: Estad
   const base = baseDoBanco(dados, pav)
   const cfg = configDoPavimento(dados, pav, e)
   const ignorados: string[] = []
-  // 1) Sem renomear/manter/ajustes: os pares (nome na planta, área) que existem.
-  const crua = extrair({ ...cfg, renomear: [], manter_codigo: {}, marcadores_ajustados: {} }, { [pav]: pagina }, null)
+  const modoNome = Boolean(cfg.rotulos_sem_area)
+  // 1) Sem renomear/descartes/manter/ajustes: os pares (nome na planta, área) — ou, no modo
+  // nome, os rótulos (nome na planta, número) — que existem.
+  const crua = extrair(
+    { ...cfg, renomear: [], rotulos_descartados: [], manter_codigo: {}, marcadores_ajustados: {} },
+    { [pav]: pagina },
+    null,
+  )
+  const rotulos = new Set(crua.ambientes.map((a) => JSON.stringify([a.nome_planta, a.numero_rotulo ?? null])))
+  const descartados = (cfg.rotulos_descartados ?? []).filter((d) => {
+    if (!modoNome) return false
+    const ok = rotulos.has(JSON.stringify([d.nome_planta, d.numero ?? null]))
+    if (!ok) ignorados.push(`Descartar ${descricaoRotulo(d.nome_planta, d.numero)}: rótulo não está na planta`)
+    return ok
+  })
+  const descartadosChaves = new Set(descartados.map((d) => JSON.stringify([d.nome_planta, d.numero ?? null])))
   const pares = new Set(crua.ambientes.map((a) => JSON.stringify([a.nome_planta, a.area_m2])))
   const renomear = (cfg.renomear ?? []).filter((r) => {
-    const ok = pares.has(JSON.stringify([r.nome_planta, r.area_m2 === null ? null : Number(r.area_m2)]))
+    let ok: boolean
+    if (modoNome) {
+      const k = JSON.stringify([r.nome_planta, r.numero ?? null])
+      ok = rotulos.has(k) && !descartadosChaves.has(k)
+      if (!ok) {
+        ignorados.push(
+          `Renomear ${descricaoRotulo(r.nome_planta, r.numero)} → "${r.nome_operacional}": rótulo não está na planta`,
+        )
+      }
+      return ok
+    }
+    ok = pares.has(JSON.stringify([r.nome_planta, r.area_m2 === null || r.area_m2 === undefined ? null : Number(r.area_m2)]))
     if (!ok) ignorados.push(`Renomear "${r.nome_planta}" (${r.area_m2 ?? 'sem área'} m²) → "${r.nome_operacional}": rótulo não está na planta`)
     return ok
   })
   // 2) Códigos calculados com os nomes finais: o que `manter_codigo` pode usar.
-  const calc = extrair({ ...cfg, renomear, manter_codigo: {}, marcadores_ajustados: {} }, { [pav]: pagina }, null)
+  const calc = extrair(
+    { ...cfg, renomear, rotulos_descartados: descartados, manter_codigo: {}, marcadores_ajustados: {} },
+    { [pav]: pagina },
+    null,
+  )
   const calculados = new Set(calc.ambientes.map((a) => a.id))
   const conhecidos = new Set([...(base?.ambientes ?? []), ...(base?.ambientes_removidos ?? [])].map((a) => a.id))
   const manter = Object.fromEntries(
@@ -185,9 +230,11 @@ export function extrairPavimento(dados: DadosEditorPlanta, pav: string, e: Estad
   )
   // 3) Final; pinos ajustados de códigos que não existem são ignorados.
   const finais = new Set(
-    extrair({ ...cfg, renomear, manter_codigo: manter, marcadores_ajustados: {} }, { [pav]: pagina }, base).ambientes.map(
-      (a) => a.id,
-    ),
+    extrair(
+      { ...cfg, renomear, rotulos_descartados: descartados, manter_codigo: manter, marcadores_ajustados: {} },
+      { [pav]: pagina },
+      base,
+    ).ambientes.map((a) => a.id),
   )
   const ajustes = Object.fromEntries(
     Object.entries(cfg.marcadores_ajustados ?? {}).filter(([k, v]) => {
@@ -197,7 +244,7 @@ export function extrairPavimento(dados: DadosEditorPlanta, pav: string, e: Estad
       return ok
     }),
   )
-  const config = { ...cfg, renomear, manter_codigo: manter, marcadores_ajustados: ajustes }
+  const config = { ...cfg, renomear, rotulos_descartados: descartados, manter_codigo: manter, marcadores_ajustados: ajustes }
   return { resultado: extrair(config, { [pav]: pagina }, base), config, ignorados }
 }
 
@@ -233,6 +280,15 @@ export function renomearAmbiente(dados: DadosEditorPlanta, e0: EstadoEdicao, a: 
     const i = indiceManual(e, a)
     if (i < 0) throw new ErroPlanta(`Ambiente manual não encontrado: ${a.nome_operacional}`)
     e.ambientes_manuais[i].nome_operacional = novo
+  } else if (a.numero_rotulo !== undefined && e.rotulos_sem_area) {
+    // Planta sem área (modo nome): a chave é (pavimento, nome na planta, número do rótulo).
+    const numero = a.numero_rotulo ?? null
+    const chave = (r: Renomear) =>
+      r.pavimento === a.pavimento && r.nome_planta === a.nome_planta && (r.numero ?? null) === numero
+    e.renomear = [
+      ...e.renomear.filter((r) => !chave(r)),
+      { pavimento: a.pavimento, nome_planta: a.nome_planta!, numero, nome_operacional: novo },
+    ]
   } else {
     const chave = (r: Renomear) =>
       r.pavimento === a.pavimento && r.nome_planta === a.nome_planta && (r.area_m2 ?? null) === (a.area_m2 ?? null)
@@ -248,6 +304,35 @@ export function renomearAmbiente(dados: DadosEditorPlanta, e0: EstadoEdicao, a: 
   } else {
     moverAjuste(e, a.id, calculado)
   }
+  return e
+}
+
+const mesmoRotulo = (d: RotuloDescartado, pav: string, nome: string, numero: number | null) =>
+  d.pavimento === pav && d.nome_planta === nome && (d.numero ?? null) === numero
+
+/** Modo nome: o rótulo não é ambiente (ex.: segundo rótulo do mesmo cômodo). */
+export function descartarRotulo(e0: EstadoEdicao, a: Ambiente): EstadoEdicao {
+  if (a.nome_planta === null) throw new ErroPlanta('Só rótulos da planta podem ser descartados.')
+  const numero = a.numero_rotulo ?? null
+  const e = copia(e0)
+  e.rotulos_descartados = [
+    ...e.rotulos_descartados.filter((d) => !mesmoRotulo(d, a.pavimento, a.nome_planta!, numero)),
+    { pavimento: a.pavimento, nome_planta: a.nome_planta, numero },
+  ]
+  return e
+}
+
+/** Desfaz o descarte de um rótulo. */
+export function restaurarRotulo(e0: EstadoEdicao, pavimento: string, nome_planta: string, numero: number | null): EstadoEdicao {
+  const e = copia(e0)
+  e.rotulos_descartados = e.rotulos_descartados.filter((d) => !mesmoRotulo(d, pavimento, nome_planta, numero ?? null))
+  return e
+}
+
+/** Liga (config) ou desliga (`null`) o modo nome da obra. */
+export function definirRotulosSemArea(e0: EstadoEdicao, config: RotulosSemArea | null): EstadoEdicao {
+  const e = copia(e0)
+  e.rotulos_sem_area = config === null ? null : copia(config)
   return e
 }
 
@@ -405,6 +490,14 @@ export function configParaSalvar(dados: DadosEditorPlanta, pav: string, e: Estad
   c.nomes_fixos = copia(e.nomes_fixos)
   c.categorias = copia(e.categorias)
   c.renomear = [...e.renomear.filter((r) => r.pavimento !== pav), ...copia(efetiva.renomear ?? [])]
+  const descartados = [
+    ...e.rotulos_descartados.filter((d) => d.pavimento !== pav),
+    ...copia(efetiva.rotulos_descartados ?? []),
+  ]
+  if (descartados.length > 0) c.rotulos_descartados = descartados
+  else delete c.rotulos_descartados
+  if (e.rotulos_sem_area) c.rotulos_sem_area = copia(e.rotulos_sem_area)
+  else delete c.rotulos_sem_area
   c.ambientes_manuais = copia(e.ambientes_manuais)
   c.manter_codigo = {
     ...Object.fromEntries(Object.entries(e.manter_codigo).filter(([, v]) => !doPavimento(dados, pav, v))),
